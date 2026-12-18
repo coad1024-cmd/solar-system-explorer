@@ -58,6 +58,7 @@ export function createEyeState() {
     fix: null,
     fixN: 0,
     hover: null,
+    hoverPlanet: null,
     hoverAt: -1e9,
     grab: null,
     grabAt: -1e9,

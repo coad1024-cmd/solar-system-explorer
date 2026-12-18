@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { onWords, simSpeech, voiceTick } from '../../public/src/voice.js';
+import { onWords, setVoiceHooks, simSpeech, voiceTick } from '../../public/src/voice.js';
 import { setCloud } from '../../public/src/cloud.js';
+import { SOLAR, initSolarBodies } from '../../public/src/solar.js';
 import { DIM, EYE, SEL, VIEW, VOICE, mouse, resetView, undoState, zoomAt } from '../../public/src/state.js';
 
 function setupVoiceCloud() {
@@ -143,5 +144,36 @@ test('voice calibrate distinguishes loading face model from eye tracking off', (
     EYE.face = prevFace;
     EYE.simUntil = prevSim;
     mouse.inside = false;
+  }
+});
+
+test('voice commands dispatch planet navigation and orbit playback controls', () => {
+  initSolarBodies();
+  const calls = [];
+  setVoiceHooks({
+    selectPlanet: (id, opts) => calls.push(['select', id, opts]),
+    setOrbitPlaying: (on) => calls.push(['play', on]),
+    stepOrbitSpeed: (dir) => calls.push(['speed', dir]),
+    startQuiz: () => calls.push(['quiz']),
+    readFact: () => calls.push(['read']),
+  });
+  try {
+    SOLAR.showPlanets = true;
+    const t0 = performance.now();
+    simSpeech('saturn', t0, 0.95);
+    simSpeech('pause', t0 + 100, 0.95);
+    simSpeech('faster', t0 + 200, 0.95);
+    simSpeech('quiz', t0 + 300, 0.95);
+    simSpeech('read', t0 + 400, 0.95);
+    assert.deepEqual(calls, [
+      ['select', 'saturn', { zoom: true }],
+      ['play', false],
+      ['speed', 1],
+      ['quiz'],
+      ['read'],
+    ]);
+  } finally {
+    setVoiceHooks({});
+    resetView();
   }
 });

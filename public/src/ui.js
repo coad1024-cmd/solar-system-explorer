@@ -3,10 +3,11 @@ import { clamp, mix } from './math.js';
 import { POSES, POSE_TH_DEFAULT, confusion, fitThresholds, handPose } from './pose.js';
 import { convexHull, sampleBox } from './vision-classic.js';
 import { ACT_COLOUR, brushR, finishLasso, lassoAdd } from './gestures.js';
+import { PLANETS, PLANET_MAP, SOLAR, currentQuizPrompt, drawSolar, planetAtScreen } from './solar.js';
 import {
   COACH, Calib, DIM, EYE, G, P, REC, S, SEL, TH_KEY, TOUCH, UI_KEY, V, VIEW, VOICE,
   app, ctl, ctls, faceSeen, handsGuide, lat, mouse, mp, mpCamera, pct, primary,
-  pushUndo, resetView, say, selClear, undoState, usingMouse, viewMoved,
+  pushUndo, say, selClear, undoState, usingMouse, viewMoved,
   eyesLive, flow,
 } from './state.js';
 
@@ -17,47 +18,47 @@ const MOD_LABEL = IS_MAC ? '⌘ + drag' : 'Ctrl + drag';
 
 const CHIPS = {
   hands: [
-    ['gather', 'Fist', 'gather & carry'],
-    ['scatter', 'Spread', 'scatter'],
-    ['pan', 'Flat palm', 'pan, the view moves opposite'],
-    ['select', 'Pinch', 'select; drag to paint'],
-    ['draw', 'Point', 'draw a loop to select'],
-    ['zoom', 'Pinch both', 'apart zooms in, together out'],
+    ['select', 'Pinch', 'pick a planet or paint'],
+    ['gather', 'Fist', 'swirl dust · grab gazed'],
+    ['scatter', 'Spread', 'push space dust away'],
+    ['pan', 'Flat palm', 'glide across space'],
+    ['draw', 'Point', 'circle a planet or belt'],
+    ['zoom', 'Pinch both', 'pull apart to zoom in'],
   ],
   basic: [
-    ['gather', 'Fist', 'gather & carry'],
-    ['scatter', 'Spread', 'scatter'],
+    ['gather', 'Fist', 'gather asteroids'],
+    ['scatter', 'Spread', 'scatter space dust'],
   ],
   mouse: [
-    ['gather', 'Left drag', 'gather'],
-    ['scatter', 'Right drag', 'scatter'],
-    ['zoom', 'Wheel', 'zoom'],
-    ['pan', 'Middle drag', 'pan'],
+    ['select', 'Click', 'inspect a planet'],
+    ['pan', 'Drag', 'glide across space'],
+    ['zoom', 'Wheel', 'zoom in & out'],
+    ['gather', 'Swirl mode', 'gather / scatter dust'],
     ['draw', MOD_LABEL, 'loop to select'],
-    ['clear', 'Esc · Z', 'clear · reset view'],
+    ['clear', 'Space · Z', 'pause orbits · reset'],
   ],
   eyes: [
-    ['look', 'Look', 'at a cluster: it lights up'],
-    ['grab', 'Fist', 'grab what you look at'],
-    ['move', 'Look again', 'it flies there'],
-    ['drop', 'Open hand', 'drop it'],
-    ['zoom', 'Pinch both', 'zoom in on small clusters'],
+    ['look', 'Look', 'aim at a planet or belt'],
+    ['grab', 'Fist', 'fly to planet or grab dust'],
+    ['move', 'Look again', 'move asteroids there'],
+    ['drop', 'Open hand', 'release dust'],
+    ['zoom', 'Pinch both', 'zoom in on planets'],
   ],
 };
 
 const TIPS = {
   none: [
-    'Pinch your thumb and index finger over some points to select them.',
-    'Point one finger and draw a loop around some points to select them.',
-    'Hold a flat palm, fingers together, and move it to pan. The view goes the other way.',
-    'Close a fist over some points to gather them, then move it to carry them.',
-    'Spread your fingers wide to scatter the points under your hand.',
-    'Press S and the points take the shape of your hand.',
+    'Click or pinch any planet (or tap a pill above) to fly there and read its facts!',
+    'Press Space Mission in the panel to hunt planets from science clues.',
+    'Point one finger and draw a loop around a planet or asteroid belt to select it.',
+    'Hold a flat palm and glide to pan across space; hold both palms flat to reset.',
+    'Pause orbits or switch between Kid View and True Scale to compare planet sizes!',
+    'Press S and the asteroid dust forms the shape of your hand.',
   ],
   sel: [
-    'Pinch with both hands, then pull them apart to zoom in on the selection.',
-    'A fist now gathers only the selected points.',
-    'Pinch inside the selection to add to it, or over empty space to clear it.',
+    'Pinch with both hands, then pull them apart to zoom closer.',
+    'A fist now gathers only your selected asteroids.',
+    'Click or pinch any planet to focus on it and hear fun space facts.',
   ],
 };
 
@@ -219,10 +220,12 @@ function drawVoice(x) {
 
 export function drawHud(hctx) {
   const dpr = window.devicePixelRatio || 1;
+  const now = performance.now();
   const sx = (wx) => wx * VIEW.z + VIEW.x;
   const sy = (wy) => wy * VIEW.z + VIEW.y;
   hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   hctx.clearRect(0, 0, DIM.W, DIM.H);
+  drawSolar(hctx, now);
   hctx.font = '600 12px "Segoe UI", system-ui, sans-serif';
   hctx.textAlign = 'center';
 
@@ -302,8 +305,11 @@ export function drawHud(hctx) {
   }
   drawVoice(hctx);
   if (viewMoved()) {
+    const bar = $('planet-bar');
+    const barRect = bar && !bar.hidden ? bar.getBoundingClientRect() : null;
+    const zy = barRect && barRect.height ? Math.min(DIM.H - 120, Math.round(barRect.bottom + 16)) : 24;
     hctx.fillStyle = '#a6aeb8';
-    hctx.fillText(`${VIEW.z.toFixed(1)}× · Z resets the view`, DIM.W / 2, 24);
+    hctx.fillText(`${VIEW.z.toFixed(1)}× · Z resets the view`, DIM.W / 2, zy);
   }
 }
 
@@ -611,25 +617,28 @@ export function drawGlyphs(now) {
 
 export function eyeCoach() {
   if (!eyesLive() || EYE.cal) return '';
-  if (EYE.grab) return `Holding ${EYE.grab.idx.length.toLocaleString()} points. Look where they should go and they fly there. Open your hand to drop them.`;
-  if (EYE.hover) return `Looking at ${EYE.hover.idx.length.toLocaleString()} points. Close a fist to grab them.`;
+  if (EYE.grab) return `Holding ${EYE.grab.idx.length.toLocaleString()} asteroids. Look where they should go and open your hand to drop them.`;
+  if (EYE.hoverPlanet && PLANET_MAP[EYE.hoverPlanet]) {
+    return `Looking at ${PLANET_MAP[EYE.hoverPlanet].name}. Close a fist to fly there!`;
+  }
+  if (EYE.hover) return `Looking at ${EYE.hover.idx.length.toLocaleString()} asteroids. Close a fist to grab them.`;
   if (EYE.on && !EYE.model) return 'Eye tracking is not calibrated. Press K and look at the dots.';
   if (EYE.on && !faceSeen()) return 'Eye tracking cannot see your face. Face the camera, about an arm’s length away.';
-  return 'Look at a cluster of points to light it up. Too small to pick? Pinch with both hands and pull apart to zoom in first.';
+  return 'Look at a planet or cluster to highlight it. Pinch both hands to zoom closer.';
 }
 
 const SHAPE_SAY = {
-  off: 'The points are your data again.',
-  hand: 'The points are your hand. Make a shape: a fist, a point, a peace sign. Press S to let them go.',
-  camera: 'The points draw your camera: brighter spots get more points. Press S to let them go.',
-  picture: 'The points draw your picture. Press S to let them go.',
+  off: 'The asteroids are orbiting again.',
+  hand: 'The asteroids are your hand. Make a shape: a fist, a point, a peace sign. Press S to let them go.',
+  camera: 'The asteroids draw your camera: brighter spots get more dust. Press S to let them go.',
+  picture: 'The asteroids draw your picture. Press S to let them go.',
 };
 
 export function coachLine(now) {
   if (COACH.until > now) return COACH.msg;
   if (app.statusError) return app.statusError;
-  if (app.camStarting) return 'Allow the camera to steer the points with your hands. Frames never leave this tab.';
-  if (usingMouse()) return 'Mouse mode. Press Use my hands to steer the points with your hands instead.';
+  if (app.camStarting) return 'Allow the camera to steer planets & asteroids with your hands. Frames never leave this tab.';
+  if (usingMouse()) return 'Click any planet or pill to explore! Drag to steer, scroll to zoom, or press Use my hands.';
   if (app.source === 'synthetic') return 'A drawn hand opens and closes on its own. Press Use my hands to use yours.';
   if (!handsGuide()) {
     return flow.phase === 'tracking'
@@ -745,7 +754,7 @@ export function refreshStatus() {
   const found = mpOn ? nh > 0 : ctl.res && ctl.res.found;
   const who = app.source === 'synthetic' ? 'The synthetic hand' : 'Your hand';
   const msg = {
-    idle: 'Mouse: hold the left button to gather, the right button (or Shift) to scatter. Press Camera to use your hand.',
+    idle: 'Click any planet to learn about it, drag to swirl dust, wheel to zoom, or press Camera.',
     'bg-wait': `Hands out of view. Reading the background in ${flow.left || 0}…`,
     'bg-capture': 'Reading the background…',
     colour: 'Hold an open palm over the box in the camera view. It captures on its own after a moment, or press C.',
@@ -1049,7 +1058,147 @@ export function refreshPanel(now, visionFps, camInfo) {
   if (flow.phase === 'tracking') refreshStatus();
   else refreshButtons();
   refreshRecorder();
+  refreshSolarUI();
   refreshGuide(now);
+}
+
+let lastFactId = '';
+
+export function syncCamOpen() {
+  if (typeof document !== 'undefined') {
+    document.body.classList.toggle('cam-open', app.camVisible && app.source !== 'mouse');
+  }
+}
+
+export function buildPlanetBar(onSelectPlanet) {
+  const bar = $('planet-bar');
+  if (!bar) return;
+  bar.textContent = '';
+  for (const p of PLANETS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'planet-pill';
+    btn.dataset.id = p.id;
+    btn.setAttribute('aria-pressed', 'false');
+    const dot = document.createElement('i');
+    dot.setAttribute('aria-hidden', 'true');
+    dot.style.backgroundColor = p.color;
+    const label = document.createElement('span');
+    label.textContent = p.id === 'sun' ? 'Sun' : p.name;
+    btn.append(dot, label);
+    btn.onclick = () => onSelectPlanet(p.id);
+    bar.append(btn);
+  }
+}
+
+export function refreshSolarUI() {
+  const playBtn = $('solar-play');
+  if (!playBtn) return;
+
+  playBtn.setAttribute('aria-pressed', String(SOLAR.playing));
+  if (playBtn.firstChild) playBtn.firstChild.textContent = SOLAR.playing ? 'Orbits: Play ' : 'Orbits: Paused ';
+
+  const speedText = SOLAR.speed % 1 === 0 ? `${SOLAR.speed}×` : `${SOLAR.speed.toFixed(1)}×`;
+  $('solar-speed').textContent = `Speed: ${speedText}`;
+  $('solar-scale').setAttribute('aria-pressed', String(SOLAR.trueScale));
+  $('solar-scale').textContent = SOLAR.trueScale ? 'Size: True Scale' : 'Size: Kid View';
+  $('solar-orbits').setAttribute('aria-pressed', String(SOLAR.showOrbits));
+  $('solar-autoread').setAttribute('aria-pressed', String(SOLAR.autoRead));
+  $('solar-quiz').setAttribute('aria-pressed', String(SOLAR.quiz.active));
+  $('solar-quiz').textContent = SOLAR.quiz.active ? 'End Mission' : 'Space Mission';
+
+  const bar = $('planet-bar');
+  bar.hidden = !SOLAR.showPlanets;
+  for (const btn of bar.children) {
+    const id = btn.dataset.id;
+    btn.setAttribute('aria-pressed', String(id === SOLAR.selectedId && SOLAR.showPlanets));
+    btn.classList.toggle('solved', SOLAR.quiz.solved.has(id));
+  }
+
+  const Q = SOLAR.quiz;
+  const quizCard = $('quiz-card');
+  quizCard.hidden = !Q.active || !SOLAR.showPlanets;
+  if (Q.active && SOLAR.showPlanets) {
+    const prompt = currentQuizPrompt();
+    $('quiz-progress').textContent = prompt ? `Mission ${prompt.num} of ${prompt.total}` : 'Mission Complete!';
+    $('quiz-score').textContent = prompt ? `★ ${Q.score}` : `★ ${Q.score} / ${Q.order.length}`;
+    $('quiz-clue').textContent = prompt
+      ? prompt.clue
+      : `Amazing explorer! You solved ${Q.score} out of ${Q.order.length} space clues!`;
+    const fb = $('quiz-feedback');
+    fb.textContent = Q.feedback || '';
+    fb.className = Q.feedbackKind || '';
+    $('quiz-skip').textContent = prompt ? 'Next Clue' : 'Play Again';
+  }
+
+  const p = SOLAR.showPlanets && SOLAR.selectedId ? PLANET_MAP[SOLAR.selectedId] : null;
+  const factCard = $('fact-card');
+  factCard.hidden = !p;
+  if (typeof document !== 'undefined') document.body.classList.toggle('fact-open', !!p);
+  if (!p) {
+    lastFactId = '';
+    return;
+  }
+  if (lastFactId === p.id) return;
+  lastFactId = p.id;
+
+  const badge = $('fact-badge');
+  badge.style.backgroundColor = p.color;
+  badge.style.boxShadow = `0 0 12px ${p.accent || p.color}`;
+  $('fact-name').textContent = p.name;
+  $('fact-kind').textContent = p.kind;
+
+  const cmp = $('fact-compare');
+  cmp.textContent = '';
+  const cmpTitle = document.createElement('div');
+  cmpTitle.textContent = p.id === 'earth'
+    ? 'Home planet! Baseline diameter: 1.0× Earth (12,742 km).'
+    : p.earthSize >= 1
+      ? `Diameter: ${p.earthSize}× wider than Earth!`
+      : `Diameter: ${p.earthSize}× Earth’s width (smaller than Earth!)`;
+  const bars = document.createElement('div');
+  bars.className = 'cmp-bars';
+  const unit = p.earthSize > 30 ? 3.2 : p.earthSize > 3 ? 2.8 : 14;
+  const earthPx = clamp(Math.round(unit), 4, 14);
+  const bodyPx = p.id === 'sun' ? 32 : clamp(Math.round(unit * p.earthSize), 4, 31);
+  const mkDot = (px, col) => {
+    const s = document.createElement('span');
+    s.className = 'cmp-dot';
+    s.style.width = `${px}px`;
+    s.style.height = `${px}px`;
+    s.style.backgroundColor = col;
+    return s;
+  };
+  const eLabel = document.createElement('span');
+  eLabel.textContent = 'Earth';
+  const pLabel = document.createElement('span');
+  pLabel.textContent = p.id === 'sun' ? 'Sun' : p.name;
+  bars.append(mkDot(earthPx, '#4b9cff'), eLabel, mkDot(bodyPx, p.color), pLabel);
+  cmp.append(cmpTitle, bars);
+
+  const stats = $('fact-stats');
+  stats.textContent = '';
+  for (const [label, val] of [
+    ['Distance', p.distLabel],
+    ['Day length', p.dayLen],
+    ['Orbit year', p.yearLen],
+    ['Temperature', p.temp],
+    ['Moons', p.moonsCount],
+  ]) {
+    const dt = document.createElement('dt');
+    const dd = document.createElement('dd');
+    dt.textContent = label;
+    dd.textContent = val;
+    stats.append(dt, dd);
+  }
+
+  const list = $('fact-list');
+  list.textContent = '';
+  for (const fact of p.facts) {
+    const li = document.createElement('li');
+    li.textContent = fact;
+    list.append(li);
+  }
 }
 
 export function setDragMode(m, quiet, setSourceFn) {
@@ -1071,9 +1220,12 @@ export function setDragMode(m, quiet, setSourceFn) {
 export function wireUI(actions) {
   const {
     startCamera, setSource, setEngine, requestBackground, requestColour, requestPose,
-    setCloud, cloudClusters, setShape, toggleShape, loadShapePicture, setEyes, startEyeCal,
+    setShape, toggleShape, loadShapePicture, setEyes, startEyeCal,
     stopEyeCal, forgetGaze, dropGrab, setVoice, selfTest, loadFile, camInfo,
-    zoomAt, toWorldX, toWorldY, clampView, resetView, setView, resize,
+    zoomAt, toWorldX, toWorldY, clampView, setView, resize,
+    selectPlanet, stepSelectedPlanet, resetSolarView, resetSolarCloud,
+    toggleOrbitPlay, stepOrbitSpeed, toggleSolarScale, toggleOrbits, toggleAutoRead,
+    startSolarQuiz, stopSolarQuiz, nextQuizClue, readSelectedFact,
   } = actions;
 
   $('src-camera').onclick = () => startCamera();
@@ -1098,8 +1250,20 @@ export function wireUI(actions) {
   $('rec-reset').onclick = () => { setPoseTh(POSE_TH_DEFAULT); refreshRecorder(true); };
   $('rec-clear').onclick = () => { REC.clips = []; refreshRecorder(true); };
 
-  $('cloud-new').onclick = () => setCloud(cloudClusters((Math.random() * 1e9) | 0, DIM.W, DIM.H));
-  $('view-reset').onclick = () => { resetView(); say('View reset.', 1500); };
+  $('cloud-new').onclick = () => resetSolarCloud();
+  $('view-reset').onclick = () => resetSolarView(true);
+  $('solar-quiz').onclick = () => (SOLAR.quiz.active ? stopSolarQuiz() : startSolarQuiz());
+  $('solar-play').onclick = () => toggleOrbitPlay();
+  $('solar-speed').onclick = () => stepOrbitSpeed();
+  $('solar-scale').onclick = () => toggleSolarScale();
+  $('solar-orbits').onclick = () => toggleOrbits();
+  $('solar-autoread').onclick = () => toggleAutoRead();
+  $('quiz-skip').onclick = () => nextQuizClue();
+  $('quiz-stop').onclick = () => stopSolarQuiz();
+  $('fact-close').onclick = () => selectPlanet(null);
+  $('fact-prev').onclick = () => stepSelectedPlanet(-1);
+  $('fact-next').onclick = () => stepSelectedPlanet(1);
+  $('fact-read').onclick = () => readSelectedFact();
   $('sel-clear').onclick = () => {
     if (SEL.count) {
       pushUndo();
@@ -1140,6 +1304,7 @@ export function wireUI(actions) {
     app.camVisible = !app.camVisible;
     $('cam-view').setAttribute('aria-pressed', String(app.camVisible));
     $('camfig').classList.toggle('hidden', !app.camVisible || app.source === 'mouse');
+    syncCamOpen();
   }
 
   $('panel-min').onclick = togglePanel;
@@ -1171,6 +1336,12 @@ export function wireUI(actions) {
   addEventListener('keydown', (e) => {
     if (EYE.cal) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (e.code === 'Space' || e.key === ' ') {
+      if (e.target && e.target.closest && e.target.closest('button, summary, a')) return;
+      e.preventDefault();
+      toggleOrbitPlay();
+      return;
+    }
     const k = e.key.toLowerCase();
     if (k === 'b') requestBackground();
     else if (k === 'c') requestColour();
@@ -1181,12 +1352,16 @@ export function wireUI(actions) {
     else if (k === 'm') app.showMask = !app.showMask;
     else if (k === 'h') togglePanel();
     else if (k === 'g') toggleGuide();
-    else if (k === 'z') resetView();
+    else if (k === 'z') resetSolarView(true);
     else if (k === 'u') { if (undoState()) { say('Undone.', 1500); refreshButtons(); } }
+    else if (k === 'arrowleft' && SOLAR.selectedId) stepSelectedPlanet(-1);
+    else if (k === 'arrowright' && SOLAR.selectedId) stepSelectedPlanet(1);
     else if (k === 'escape') {
       if (EYE.cal) stopEyeCal();
       else if (EYE.grab) dropGrab();
       else if (SEL.count) { pushUndo(); selClear(); say('Selection cleared.', 2000); refreshButtons(); }
+      else if (SOLAR.selectedId) selectPlanet(null);
+      else if (SOLAR.quiz.active) stopSolarQuiz();
     }
     else if (k === 'e') setEyes(!EYE.on);
     else if (k === 'k') {
@@ -1201,13 +1376,13 @@ export function wireUI(actions) {
   });
   addEventListener('keyup', (e) => { if (e.key === 'Shift') mouse.shift = false; });
 
-  const UI_SEL = '#panel, #camfig, #guide, #eyecal';
+  const UI_SEL = '#panel, #camfig, #guide, #eyecal, #planet-bar, #fact-card, #quiz-card';
   const movesPoints = () => app.dragMode === 'points' && app.source === 'mouse';
 
   function endMouseDrags(buttons) {
     if (mouse.lasso && !(buttons & 1)) {
       mouse.lasso = false;
-      finishLasso('mouse');
+      finishLasso('mouse', (id) => selectPlanet(id, { zoom: true }));
       refreshButtons();
     }
     if (mouse.pan && !(buttons & mouse.panBtn)) {
@@ -1293,12 +1468,13 @@ export function wireUI(actions) {
       mouse.inside = false;
       const now = performance.now();
       const tap = now - TOUCH.downAt < 250 && TOUCH.moved < 12;
-      if (tap && now - TOUCH.lastTap < 320 && Math.hypot(e.clientX - TOUCH.lastX, e.clientY - TOUCH.lastY) < 40) {
+      const hit = tap && SOLAR.showPlanets ? planetAtScreen(e.clientX, e.clientY, 28) : null;
+      if (hit) {
         TOUCH.lastTap = 0;
-        if (!movesPoints()) {
-          resetView();
-          say('View reset.', 1500);
-        }
+        selectPlanet(hit.id, { zoom: true });
+      } else if (tap && now - TOUCH.lastTap < 320 && Math.hypot(e.clientX - TOUCH.lastX, e.clientY - TOUCH.lastY) < 40) {
+        TOUCH.lastTap = 0;
+        if (!movesPoints()) resetSolarView(true);
       } else if (tap) {
         TOUCH.lastTap = now;
         TOUCH.lastX = e.clientX;
@@ -1317,6 +1493,15 @@ export function wireUI(actions) {
     mouse.y = e.clientY;
     mouse.inside = true;
     mouse.shift = e.shiftKey;
+    if (mouse.clickCandidate && Math.hypot(e.clientX - mouse.downX, e.clientY - mouse.downY) >= 8) {
+      mouse.clickCandidate = false;
+    }
+    if (!e.buttons && !mouse.lasso && !mouse.pan) {
+      const onUi = e.target && e.target.closest && e.target.closest(UI_SEL);
+      const hp = !onUi && SOLAR.showPlanets ? planetAtScreen(e.clientX, e.clientY, 16) : null;
+      SOLAR.hoveredId = hp ? hp.id : null;
+      document.body.classList.toggle('planet-hover', !!hp);
+    }
     if (mouse.lasso) lassoAdd('mouse', e.clientX, e.clientY);
   });
 
@@ -1334,6 +1519,7 @@ export function wireUI(actions) {
     mouse.x = e.clientX;
     mouse.y = e.clientY;
     mouse.inside = true;
+    mouse.clickCandidate = false;
     // Check Ctrl/Cmd lasso BEFORE !movesPoints() so Ctrl+drag works in Pan & zoom mode too!
     if (e.button === 1) {
       startPan(4);
@@ -1342,8 +1528,11 @@ export function wireUI(actions) {
       mouse.lasso = true;
       G.lasso = { owner: 'mouse', pts: [toWorldX(e.clientX), toWorldY(e.clientY)] };
       e.preventDefault();
-    } else if (e.button === 0 && !movesPoints()) {
-      startPan(1);
+    } else if (e.button === 0) {
+      mouse.downX = e.clientX;
+      mouse.downY = e.clientY;
+      mouse.clickCandidate = true;
+      if (!movesPoints()) startPan(1);
     }
   });
 
@@ -1356,8 +1545,15 @@ export function wireUI(actions) {
       touchUp(e);
       return;
     }
+    const wasClick = mouse.clickCandidate && e.button === 0 && !mouse.lasso
+      && Math.hypot(e.clientX - mouse.downX, e.clientY - mouse.downY) < 8;
+    mouse.clickCandidate = false;
     mouse.buttons = e.buttons;
     endMouseDrags(e.buttons);
+    if (wasClick && SOLAR.showPlanets && !(e.target && e.target.closest && e.target.closest(UI_SEL))) {
+      const hit = planetAtScreen(e.clientX, e.clientY, 20);
+      if (hit) selectPlanet(hit.id, { zoom: true });
+    }
     const inView = e.clientX >= 0 && e.clientX <= DIM.W && e.clientY >= 0 && e.clientY <= DIM.H;
     if (!inView && !mouse.lasso && !mouse.pan && !e.buttons) {
       mouse.inside = false;
@@ -1365,6 +1561,7 @@ export function wireUI(actions) {
   });
 
   addEventListener('pointercancel', (e) => {
+    mouse.clickCandidate = false;
     if (e.pointerType === 'touch') touchUp(e);
     else {
       mouse.buttons = 0;
@@ -1373,14 +1570,15 @@ export function wireUI(actions) {
   });
 
   addEventListener('dblclick', (e) => {
-    if (!e.target.closest(UI_SEL) && !movesPoints()) {
-      resetView();
-      say('View reset.', 1500);
+    if (!e.target.closest(UI_SEL) && !movesPoints() && !(SOLAR.showPlanets && planetAtScreen(e.clientX, e.clientY, 20))) {
+      resetSolarView(true);
     }
   });
 
   document.documentElement.addEventListener('pointerleave', (e) => {
     if (e.pointerType === 'touch') return;
+    SOLAR.hoveredId = null;
+    document.body.classList.remove('planet-hover');
     if (!mouse.lasso && !mouse.pan && !mouse.buttons) {
       mouse.inside = false;
     }

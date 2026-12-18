@@ -93,15 +93,101 @@ async def run_e2e() -> None:
                 else None,
             )
 
-            # 1. Mouse mode startup & WebGL2 verification
+            # 1. Mouse mode startup, WebGL2 verification, and Solar System Explorer loaded
             await page.goto(f"{base_url}/?input=mouse", wait_until="networkidle", timeout=30000)
             dbg = await page.evaluate("() => window.gestureCloud.debug()")
             assert dbg["renderer"] == "webgl2", f"Expected webgl2, got {dbg}"
-            assert dbg["points"] > 5000, f"Expected > 5000 points, got {dbg}"
+            assert dbg["points"] == 2750, f"Expected 2750 asteroid/corona points, got {dbg}"
+            solar_st = await page.evaluate("() => window.gestureCloud.solar.state()")
+            assert solar_st["showPlanets"] is True and len(solar_st["bodies"]) == 10, f"Solar init bad: {solar_st}"
+            assert await page.locator("#planet-bar .planet-pill").count() == 10
+            assert await page.locator("#fact-card").is_hidden()
             assert bad_responses == [], f"Unexpected 4xx/5xx responses: {bad_responses}"
             assert page_errors == [], f"Unexpected page errors: {page_errors}"
             assert console_errors == [], f"Unexpected console errors: {console_errors}"
-            print("[PASS] 1. Mouse startup, zero 404s/errors, WebGL2 active")
+            print("[PASS] 1. Mouse startup, Solar System (10 bodies + 2750 belt pts), zero errors, WebGL2 active")
+
+            # 1b. Solar System Explorer interactive discovery: pills, canvas hover/click, Fact Card, Quiz, hand pinch, voice
+            await page.click('.planet-pill[data-id="mars"]')
+            await page.wait_for_timeout(480)
+            assert await page.locator("#fact-card").is_visible()
+            assert await page.locator("#fact-name").inner_text() == "Mars"
+            assert "0.53" in await page.locator("#fact-compare").inner_text()
+            assert await page.evaluate("() => window.gestureCloud.view().z") > 2.2
+            await page.click("#fact-next")
+            assert await page.locator("#fact-name").inner_text() == "Jupiter"
+            await page.click("#fact-prev")
+            assert await page.locator("#fact-name").inner_text() == "Mars"
+            await page.click("#fact-close")
+            assert await page.locator("#fact-card").is_hidden()
+            await page.click("#view-reset")
+
+            # Orbit pause/play + speed + true scale + direct canvas click + hover cursor
+            await page.click("#solar-play")
+            ang0 = await page.evaluate("() => window.gestureCloud.solar.state().bodies.find(b => b.id === 'saturn').ang")
+            await page.wait_for_timeout(150)
+            sat = await page.evaluate("() => window.gestureCloud.solar.state().bodies.find(b => b.id === 'saturn')")
+            assert sat["ang"] == ang0, "Orbits did not pause"
+            await page.mouse.move(sat["sx"], sat["sy"])
+            hover_st = await page.evaluate("() => ({ id: window.gestureCloud.solar.state().hoveredId, cls: document.body.classList.contains('planet-hover') })")
+            assert hover_st == {"id": "saturn", "cls": True}, f"Hover detection failed: {hover_st}"
+            await page.mouse.click(sat["sx"], sat["sy"])
+            await page.wait_for_timeout(120)
+            assert await page.locator("#fact-name").inner_text() == "Saturn"
+            await page.click("#solar-speed")
+            assert await page.evaluate("() => window.gestureCloud.solar.state().speed") == 2
+            await page.click("#solar-scale")
+            assert await page.evaluate("() => window.gestureCloud.solar.state().trueScale") is True
+            await page.click("#solar-scale")
+            # Return speed to 1x (2 -> 4 -> 0.5 -> 1)
+            for _ in range(3):
+                await page.click("#solar-speed")
+            await page.click("#fact-close")
+            await page.click("#view-reset")
+
+            # Space Mission Quiz: wrong hint, correct score, non-overlapping quiz/fact layout
+            await page.click("#solar-quiz")
+            await page.wait_for_timeout(100)
+            q1 = await page.evaluate("() => window.gestureCloud.solar.state().quiz.prompt")
+            assert q1 and q1["num"] == 1 and q1["total"] == 10, f"Quiz prompt missing: {q1}"
+            target_id = q1["target"]["id"]
+            wrong_id = "neptune" if target_id != "neptune" else "sun"
+            await page.click(f'.planet-pill[data-id="{wrong_id}"]')
+            assert "hint" in (await page.get_attribute("#quiz-feedback", "class") or "")
+            qc_box = await page.locator("#quiz-card").bounding_box()
+            fc_box = await page.locator("#fact-card").bounding_box()
+            assert qc_box and fc_box and qc_box["x"] + qc_box["width"] <= fc_box["x"] + 2, (
+                f"Quiz card overlaps Fact card: quiz={qc_box}, fact={fc_box}"
+            )
+            await page.click(f'.planet-pill[data-id="{target_id}"]')
+            assert "pass" in (await page.get_attribute("#quiz-feedback", "class") or "")
+            assert await page.evaluate("() => window.gestureCloud.solar.state().quiz.score") == 1
+            assert "solved" in (await page.get_attribute(f'.planet-pill[data-id="{target_id}"]', "class") or "")
+            await page.click("#quiz-stop")
+            await page.click("#fact-close")
+            await page.click("#view-reset")
+
+            # Hand pinch selects planet + Voice controls Solar System
+            await page.evaluate(
+                """() => {
+                    const gc = window.gestureCloud;
+                    const earth = gc.solar.state().bodies.find((b) => b.id === 'earth');
+                    gc.simHands([{ x: earth.sx, y: earth.sy, pose: 'pinch', tip: [earth.sx, earth.sy], o: 0.3 }], 0.1);
+                    gc.simHands([{ x: earth.sx, y: earth.sy, pose: 'pinch', tip: [earth.sx, earth.sy], o: 0.3 }], 0.25);
+                }"""
+            )
+            assert await page.evaluate("() => window.gestureCloud.solar.state().selectedId") == "earth"
+            await page.evaluate("() => window.gestureCloud.simHands([], 0.65)")
+            await page.evaluate("() => window.gestureCloud.voice.say('jupiter', performance.now(), 0.95)")
+            assert await page.evaluate("() => window.gestureCloud.solar.state().selectedId") == "jupiter"
+            await page.evaluate("() => window.gestureCloud.voice.say('play', performance.now(), 0.95)")
+            assert await page.evaluate("() => window.gestureCloud.solar.state().playing") is True
+            await page.click("#fact-close")
+            await page.click("#view-reset")
+            print("[PASS] 1b. Solar System discovery, Fact Card, Quiz, hand pinch-to-planet, and voice controls OK")
+
+            # Open Vision & Asteroid Lab details for lower-level gesture/vision/CSV checks
+            await page.click("#lab-details > summary")
 
             # 2. Synthetic self-test
             st = await page.evaluate("() => window.gestureCloud.selfTest()")
@@ -109,8 +195,19 @@ async def run_e2e() -> None:
             assert st["found"] > 0.95 and st["correlation"] > 0.85
             print(f"[PASS] 2. Classic CV self-test passed (found={st['found']:.2f}, r={st['correlation']:.3f})")
 
-            # 3. Pick an actual dense point location to paint reliably
-            pt = await page.evaluate("() => window.gestureCloud.pointScreen(10)")
+            # 3. Pick an actual asteroid belt point safely away from planet centers to paint cleanly
+            pt = await page.evaluate(
+                """() => {
+                    const gc = window.gestureCloud;
+                    const bodies = gc.solar.state().bodies;
+                    for (let i = 0; i < 1600; i++) {
+                        const [x, y] = gc.pointScreen(i);
+                        if (x < 380 || x > 1180 || y < 120 || y > 680) continue;
+                        if (bodies.every((b) => Math.hypot(x - b.sx, y - b.sy) > b.sr + 45)) return [x, y];
+                    }
+                    return gc.pointScreen(10);
+                }"""
+            )
             px, py = float(pt[0]), float(pt[1])
 
             # Bug 3A fix: Paint selection with 1 hand, then 2nd hand pinches to zoom -> selection MUST stay!
@@ -254,6 +351,7 @@ async def run_e2e() -> None:
             )
             await page.wait_for_timeout(200)
             assert await page.evaluate("() => window.gestureCloud.debug().points") == 2
+            assert await page.evaluate("() => window.gestureCloud.solar.state().showPlanets") is False
             await page.set_input_files(
                 "#file",
                 {"name": "bad.csv", "mimeType": "text/csv", "buffer": b"a,b\nfoo,bar\nbaz,qux\n"},
@@ -263,11 +361,23 @@ async def run_e2e() -> None:
             assert "Could not load bad.csv" in err_txt
             await page.click("#cloud-new")
             await page.wait_for_timeout(150)
-            assert await page.evaluate("() => window.gestureCloud.debug().points") > 5000
-            print("[PASS] 9. Quoted CSV loaded (2 pts) and invalid CSV handled cleanly")
+            assert await page.evaluate("() => window.gestureCloud.debug().points") == 2750
+            assert await page.evaluate("() => window.gestureCloud.solar.state().showPlanets") is True
+            print("[PASS] 9. Quoted CSV loaded (hiding planets), invalid CSV handled, Solar Belt restored OK")
 
-            # 10. Eye gaze + voice simulation
-            pt2 = await page.evaluate("() => window.gestureCloud.pointScreen(20)")
+            # 10. Eye gaze + voice simulation (use clean asteroid belt point >= 45px from any planet)
+            pt2 = await page.evaluate(
+                """() => {
+                    const gc = window.gestureCloud;
+                    const bodies = gc.solar.state().bodies;
+                    for (let i = 10; i < 1600; i++) {
+                        const [x, y] = gc.pointScreen(i);
+                        if (x < 380 || x > 1180 || y < 120 || y > 680) continue;
+                        if (bodies.every((b) => Math.hypot(x - b.sx, y - b.sy) > b.sr + 50)) return [x, y];
+                    }
+                    return gc.pointScreen(20);
+                }"""
+            )
             gx, gy = float(pt2[0]), float(pt2[1])
             voice_res = await page.evaluate(
                 """([gx, gy]) => {
@@ -413,6 +523,7 @@ async def run_e2e() -> None:
             print("[PASS] 13. Synthetic mode calibrated and tracked hand automatically")
 
             # 14. Image upload & Picture shape mode (PNG)
+            await page.click("#lab-details > summary")
             png_bytes = make_png()
             await page.set_input_files("#file", {"name": "swatch.png", "mimeType": "image/png", "buffer": png_bytes})
             await page.wait_for_timeout(250)
@@ -428,7 +539,18 @@ async def run_e2e() -> None:
             await page.click("#cloud-new")
             await page.click("#src-mouse")
             await page.wait_for_timeout(150)
-            pt3 = await page.evaluate("() => window.gestureCloud.pointScreen(15)")
+            pt3 = await page.evaluate(
+                """() => {
+                    const gc = window.gestureCloud;
+                    const bodies = gc.solar.state().bodies;
+                    for (let i = 15; i < 1600; i++) {
+                        const [x, y] = gc.pointScreen(i);
+                        if (x < 380 || x > 1180 || y < 120 || y > 680) continue;
+                        if (bodies.every((b) => Math.hypot(x - b.sx, y - b.sy) > b.sr + 45)) return [x, y];
+                    }
+                    return gc.pointScreen(15);
+                }"""
+            )
             sx, sy = float(pt3[0]), float(pt3[1])
             sim_zoom = await page.evaluate(
                 """([sx, sy]) => {
@@ -546,11 +668,11 @@ async def run_e2e() -> None:
                     send('pointerup', 2, 420, 400);
                     send('pointerup', 3, 680, 400);
                     const zoomed = window.gestureCloud.view();
-                    // Double-tap reset
-                    send('pointerdown', 4, 550, 400);
-                    send('pointerup', 4, 550, 400);
-                    send('pointerdown', 5, 550, 400);
-                    send('pointerup', 5, 550, 400);
+                    // Double-tap empty space to reset
+                    send('pointerdown', 4, 980, 180);
+                    send('pointerup', 4, 980, 180);
+                    send('pointerdown', 5, 980, 180);
+                    send('pointerup', 5, 980, 180);
                     const reset = window.gestureCloud.view();
                     return { panned, zoomed, reset };
                 }"""

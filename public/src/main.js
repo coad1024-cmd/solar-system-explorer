@@ -8,8 +8,13 @@ import {
   controlFromVision, predictCtls, predictLead, resetCtl, resetVisionClock,
 } from './gestures.js';
 import { isSoftwareWebGL, mix } from './math.js';
-import { cloudClusters, cloudFromCSV, cloudFromImage } from './parsers.js';
+import { cloudFromCSV, cloudFromImage } from './parsers.js';
 import { classifyPose, confusion, fitThresholds, handPose } from './pose.js';
+import {
+  PLANETS, PLANET_MAP, SOLAR, answerQuiz, currentQuizPrompt, initSolarBodies,
+  planetAtScreen, solarAsteroidCloud, speakFact, startQuiz, stepSolar, stopQuiz,
+  stopSpeech,
+} from './solar.js';
 import {
   Calib, DIM, EYE, P, REC, S, SEL, V, VIEW, VOICE, app, clampView, ctls, ctl,
   eyesLive, flow, lat, mp, mpCamera, pct, primary, resetView, ringPush,
@@ -17,13 +22,13 @@ import {
   toWorldY, zoomAt,
 } from './state.js';
 import {
-  applyUi, coachLine, drawCamView, drawCamViewMP, drawGlyphs, drawHud, exportRecording,
+  applyUi, buildPlanetBar, coachLine, drawCamView, drawCamViewMP, drawGlyphs, drawHud, exportRecording,
   eyeTick, feedRecorder, fitRecorded, recSamples, refreshButtons, refreshEngineUI,
-  refreshEyesUI, refreshPanel, refreshStatus, setDragMode, sizeCam,
-  startRecording, syncActionButtons, syncEyeCalModal, ui, wireUI,
+  refreshEyesUI, refreshPanel, refreshSolarUI, refreshStatus, setDragMode, sizeCam,
+  startRecording, syncActionButtons, syncCamOpen, syncEyeCalModal, ui, wireUI,
 } from './ui.js';
 import {
-  fixationAt, noteFixation, refreshVoiceUI, setVoice, setVoiceHooks,
+  animateView, fixationAt, noteFixation, refreshVoiceUI, setVoice, setVoiceHooks,
   simSpeech, voiceTick,
 } from './voice.js';
 import {
@@ -175,6 +180,7 @@ function resize() {
     c.width = Math.round(DIM.W * dpr);
     c.height = Math.round(DIM.H * dpr);
   }
+  stepSolar(0);
 }
 
 function setPhase(p) {
@@ -267,8 +273,155 @@ function forgetGaze() {
   refreshEyesUI();
 }
 
+const SPEEDS = [0.5, 1, 2, 4];
+
+function planetFocusLayout(p) {
+  const left = ui.panelMin || DIM.W <= 760 ? 16 : 340;
+  const right = DIM.W <= 760 ? 16 : 348;
+  const tx = DIM.W <= 760 ? DIM.W * 0.5 : left + Math.max(240, DIM.W - left - right) * 0.5;
+  const ty = DIM.W <= 760 ? DIM.H * 0.34 : DIM.H * 0.48;
+  const b = SOLAR.bodies.get(p.id);
+  const r = SOLAR.trueScale && b ? b.r : p.kidR;
+  const z = Math.min(7.5, Math.max(2.4, Math.round((68 / Math.max(r, 7)) * 10) / 10));
+  return { tx, ty, z };
+}
+
+function selectPlanet(id, opts = {}) {
+  const { zoom = true, quiet = false } = opts;
+  if (!id) {
+    SOLAR.selectedId = null;
+    stopSpeech();
+    refreshSolarUI();
+    return null;
+  }
+  const p = PLANET_MAP[id];
+  if (!p) return null;
+  SOLAR.showPlanets = true;
+  SOLAR.selectedId = id;
+  const b = SOLAR.bodies.get(id);
+  const qRes = SOLAR.quiz.active ? answerQuiz(id) : null;
+  if (zoom && b) {
+    const { tx, ty, z } = planetFocusLayout(p);
+    animateView(z, b.wx * VIEW.z + VIEW.x, b.wy * VIEW.z + VIEW.y, tx, ty, false, id);
+  }
+  if (!quiet) {
+    if (SOLAR.autoRead) {
+      speakFact(`${p.name}, ${p.kind}. ${p.facts[0]}`);
+    } else if (!qRes) {
+      say(`${p.name}: ${p.facts[0]}`, 4500);
+    }
+  }
+  refreshSolarUI();
+  return p;
+}
+
+function stepSelectedPlanet(delta) {
+  const cur = SOLAR.selectedId ? PLANET_MAP[SOLAR.selectedId] : null;
+  const idx = cur ? PLANETS.findIndex((x) => x.id === cur.id) : (delta > 0 ? -1 : 0);
+  const next = PLANETS[(idx + delta + PLANETS.length) % PLANETS.length];
+  selectPlanet(next.id, { zoom: true });
+}
+
+function resetSolarView(clearSelection = true) {
+  if (clearSelection) {
+    SOLAR.selectedId = null;
+    stopSpeech();
+  }
+  resetView();
+  say('Solar System view reset.', 1500);
+  refreshSolarUI();
+}
+
+function resetSolarCloud() {
+  SOLAR.showPlanets = true;
+  SOLAR.selectedId = null;
+  initSolarBodies();
+  setCloud(solarAsteroidCloud((Math.random() * 1e9) | 0, DIM.W, DIM.H));
+  resetView();
+  refreshButtons();
+  refreshSolarUI();
+  say('Solar System asteroids refreshed.', 2000);
+}
+
+function setOrbitPlaying(on) {
+  SOLAR.playing = !!on;
+  refreshSolarUI();
+  say(SOLAR.playing ? 'Planets are orbiting.' : 'Orbits paused.', 1500);
+}
+
+function toggleOrbitPlay() {
+  setOrbitPlaying(!SOLAR.playing);
+}
+
+function stepOrbitSpeed(dir = 1) {
+  const i = SPEEDS.indexOf(SOLAR.speed);
+  const next = SPEEDS[((i < 0 ? 1 : i) + (dir >= 0 ? 1 : SPEEDS.length - 1)) % SPEEDS.length];
+  SOLAR.speed = next;
+  refreshSolarUI();
+  say(`Orbit speed: ${next}×.`, 1500);
+}
+
+function toggleSolarScale() {
+  SOLAR.trueScale = !SOLAR.trueScale;
+  stepSolar(0);
+  refreshSolarUI();
+  say(
+    SOLAR.trueScale
+      ? 'True Scale sizes! Notice how tiny rocky worlds look next to Jupiter and the Sun.'
+      : 'Kid View sizes restored so every planet is easy to tap.',
+    3500
+  );
+}
+
+function toggleOrbits() {
+  SOLAR.showOrbits = !SOLAR.showOrbits;
+  refreshSolarUI();
+}
+
+function toggleAutoRead() {
+  SOLAR.autoRead = !SOLAR.autoRead;
+  if (!SOLAR.autoRead) {
+    stopSpeech();
+  } else if (SOLAR.selectedId && PLANET_MAP[SOLAR.selectedId]) {
+    const p = PLANET_MAP[SOLAR.selectedId];
+    speakFact(`${p.name}, ${p.kind}. ${p.facts[0]}`);
+  }
+  refreshSolarUI();
+}
+
+function readSelectedFact() {
+  const p = SOLAR.selectedId ? PLANET_MAP[SOLAR.selectedId] : PLANETS[3];
+  if (p) speakFact(`${p.name}. ${p.facts.join(' ')}`);
+}
+
+function startSolarQuiz() {
+  SOLAR.showPlanets = true;
+  startQuiz();
+  refreshSolarUI();
+}
+
+function stopSolarQuiz() {
+  stopQuiz();
+  refreshSolarUI();
+}
+
+function nextQuizClue() {
+  const Q = SOLAR.quiz;
+  if (!Q.active || Q.idx >= Q.order.length) {
+    startSolarQuiz();
+    return;
+  }
+  Q.idx = (Q.idx + 1) % Q.order.length;
+  Q.feedback = 'New clue! Pinch, click, look, or say its name.';
+  Q.feedbackKind = '';
+  refreshSolarUI();
+}
+
 const eyeCallbacks = createEyeGrabCallbacks({ saveGaze: saveGazeModel });
-const { gestureStep, gestureReset, simHands } = createGestureController(eyeCallbacks);
+const { gestureStep, gestureReset, simHands } = createGestureController(eyeCallbacks, {
+  onSelectPlanet: (id) => selectPlanet(id, { zoom: true }),
+  onResetView: () => resetSolarView(true),
+});
 const { dropGrab, centroidScreen } = eyeCallbacks;
 
 function eyeReset() {
@@ -278,6 +431,7 @@ function eyeReset() {
   EYE.win.length = 0;
   EYE.fix = null;
   EYE.hover = null;
+  EYE.hoverPlanet = null;
   if (EYE.grab) dropGrab(false);
   EYE.fx.reset();
   EYE.fy.reset();
@@ -303,10 +457,20 @@ function stopEyeCal() {
   refreshEyesUI();
 }
 
-setVoiceHooks({ startEyeCal });
+setVoiceHooks({
+  startEyeCal,
+  selectPlanet: (id, opts) => selectPlanet(id, opts),
+  resetSolarView: (clearSel) => resetSolarView(clearSel),
+  setOrbitPlaying,
+  stepOrbitSpeed,
+  startQuiz: startSolarQuiz,
+  readFact: readSelectedFact,
+});
 
 function pickHover() {
   EYE.hoverAt = performance.now();
+  const p = EYE.fix && SOLAR.showPlanets ? planetAtScreen(EYE.fix.x, EYE.fix.y, 48) : null;
+  EYE.hoverPlanet = p ? p.id : null;
   EYE.hover = EYE.fix ? clusterAt(EYE, P, VIEW, SEL, DIM.W, DIM.H, EYE.fix.x, EYE.fix.y) : null;
 }
 
@@ -799,6 +963,7 @@ function setSource(next) {
   Calib.fist = Calib.open = Calib.pending = null;
   V.bgCapture = null;
   $('camfig').classList.toggle('hidden', next === 'mouse' || !app.camVisible);
+  syncCamOpen();
   if (next === 'synthetic') {
     visionResize(V, 192, 144, mk);
     sizeCam(V.w, V.h);
@@ -953,8 +1118,13 @@ async function loadFile(file) {
     const pts = file.type.startsWith('image/')
       ? await cloudFromImage(file, DIM.W, DIM.H, mk)
       : cloudFromCSV(await file.text());
+    SOLAR.showPlanets = false;
+    SOLAR.selectedId = null;
+    SOLAR.quiz.active = false;
     setCloud(pts);
+    resetView();
     refreshButtons();
+    refreshSolarUI();
   } catch (err) {
     app.statusError = `Could not load ${file.name}: ${err.message}`;
     refreshStatus();
@@ -1085,6 +1255,7 @@ function loop(now) {
   }
   predictCtls();
   eyeTick(now, { eyeReset });
+  if (SOLAR.showPlanets) stepSolar(dt);
   stepPhysics(dt, ctls, video);
   renderer.render();
   drawHud(hctx);
@@ -1099,8 +1270,6 @@ wireUI({
   requestBackground,
   requestColour,
   requestPose,
-  setCloud,
-  cloudClusters,
   setShape,
   toggleShape,
   loadShapePicture,
@@ -1117,9 +1286,21 @@ wireUI({
   toWorldX,
   toWorldY,
   clampView,
-  resetView,
   setView,
   resize,
+  selectPlanet,
+  stepSelectedPlanet,
+  resetSolarView,
+  resetSolarCloud,
+  toggleOrbitPlay,
+  stepOrbitSpeed,
+  toggleSolarScale,
+  toggleOrbits,
+  toggleAutoRead,
+  startSolarQuiz,
+  stopSolarQuiz,
+  nextQuizClue,
+  readSelectedFact,
 });
 
 window.gestureCloud = {
@@ -1249,17 +1430,60 @@ window.gestureCloud = {
     }
     return c;
   },
+  solar: {
+    select: (id, opts) => selectPlanet(id, opts),
+    reset: (clearSel = true) => resetSolarView(clearSel),
+    setPlaying: setOrbitPlaying,
+    stepSpeed: stepOrbitSpeed,
+    toggleScale: toggleSolarScale,
+    startQuiz: startSolarQuiz,
+    stopQuiz: stopSolarQuiz,
+    planetAtScreen,
+    state: () => ({
+      showPlanets: SOLAR.showPlanets,
+      playing: SOLAR.playing,
+      speed: SOLAR.speed,
+      trueScale: SOLAR.trueScale,
+      showOrbits: SOLAR.showOrbits,
+      autoRead: SOLAR.autoRead,
+      selectedId: SOLAR.selectedId,
+      hoveredId: SOLAR.hoveredId,
+      t: SOLAR.t,
+      quiz: {
+        active: SOLAR.quiz.active,
+        idx: SOLAR.quiz.idx,
+        score: SOLAR.quiz.score,
+        solved: [...SOLAR.quiz.solved],
+        prompt: currentQuizPrompt(),
+      },
+      bodies: [...SOLAR.bodies.values()].map((b) => ({
+        id: b.id,
+        ang: b.ang,
+        wx: b.wx,
+        wy: b.wy,
+        r: b.r,
+        orbitR: b.orbitR,
+        sx: b.wx * VIEW.z + VIEW.x,
+        sy: b.wy * VIEW.z + VIEW.y,
+        sr: b.r * VIEW.z,
+      })),
+    }),
+  },
 };
 
 resize();
 visionResize(V, 192, 144, mk);
 sizeCam(V.w, V.h);
-setCloud(cloudClusters(20261130, DIM.W, DIM.H));
+initSolarBodies();
+setCloud(solarAsteroidCloud(20261218, DIM.W, DIM.H));
+buildPlanetBar((id) => selectPlanet(id, { zoom: true }));
 refreshEngineUI();
 setSource('mouse');
 applyUi();
+syncCamOpen();
 refreshEyesUI();
 refreshVoiceUI();
+refreshSolarUI();
 requestAnimationFrame(loop);
 
 if (app.mpPossible && new URLSearchParams(location.search).get('input') !== 'mouse') startCamera();

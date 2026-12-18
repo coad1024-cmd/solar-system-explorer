@@ -1,6 +1,7 @@
 import { clamp, clamp01, mix } from './math.js';
 import { classifyPose, opennessMP, stickyTh } from './pose.js';
 import { opennessClassic, projectCalib } from './vision-classic.js';
+import { SOLAR, bodyScreenPos, planetAtScreen } from './solar.js';
 import {
   Calib, DIM, EYE, G, P, S, SEL, V, VIEW, VOICE, app,
   clampView, ctl, ctls, eyesLive, flow, lat, mp, mouse, posCutoff,
@@ -74,6 +75,7 @@ export function resetCtl(c, notifyLeave = true) {
   c.candT = 0;
   c.act = 'none';
   c.spent = false;
+  c.selPlanet = null;
   if (notifyLeave && prevAct !== 'none' && activeLeaveHandler) {
     activeLeaveHandler(c, prevAct, 'none');
   }
@@ -135,6 +137,9 @@ export function controlFromVision(res, t) {
 
 export function controlFromMP(hands, t) {
   const fdt = visionDt(t);
+  for (const c of ctls) {
+    if (c.active && c.lost > 0 && c.lost + fdt > 0.3) resetCtl(c);
+  }
   const free = new Set(ctls);
   const pairs = [];
   const gate = 0.25 * DIM.W;
@@ -228,6 +233,7 @@ export function controlFromMouse(dt) {
   ctl.active = mouse.inside;
   ctl.pose = 'none';
   ctl.act = 'none';
+  ctl.selPlanet = null;
   const busyHand = mouse.lasso || mouse.pan;
   const spread = !busyHand && ((mouse.buttons & 2) || ((mouse.buttons & 1) && mouse.shift));
   const gather = !busyHand && (mouse.buttons & 1) && !mouse.shift;
@@ -265,7 +271,20 @@ export function lassoAdd(owner, sx, sy) {
   L.pts.push(wx, wy);
 }
 
-export function finishLasso(owner) {
+function pointInPolygon(px, py, poly) {
+  const k = poly.length / 2;
+  let inside = false;
+  for (let a = 0, b = k - 1; a < k; b = a++) {
+    const ay = poly[2 * a + 1];
+    const by = poly[2 * b + 1];
+    if ((ay > py) !== (by > py) && px < poly[2 * a] + ((py - ay) * (poly[2 * b] - poly[2 * a])) / (by - ay)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+export function finishLasso(owner, onSelectPlanet = null) {
   const L = G.lasso;
   if (!L || L.owner !== owner) return;
   G.lasso = null;
@@ -280,12 +299,22 @@ export function finishLasso(owner) {
     y1 = Math.max(y1, L.pts[i + 1]);
   }
   if (L.pts.length < 12 || Math.max(x1 - x0, y1 - y0) * VIEW.z < 40) {
-    say('That loop was too small. Draw a bigger one around the points.');
+    say('That loop was too small. Draw a bigger one around a planet or asteroids.');
     return;
+  }
+  if (onSelectPlanet && SOLAR.showPlanets) {
+    const inside = [];
+    for (const [id, b] of SOLAR.bodies) {
+      if (pointInPolygon(b.wx, b.wy, L.pts)) inside.push(id);
+    }
+    if (inside.length === 1) {
+      onSelectPlanet(inside[0]);
+      return;
+    }
   }
   pushUndo();
   const n = selPolygon(L.pts);
-  say(n ? selectedMsg(n) : 'No points inside that loop. Draw it around some points.');
+  say(n ? selectedMsg(n) : 'No planet or asteroids inside that loop.');
 }
 
 export function createEyeGrabCallbacks({ saveGaze } = {}) {
@@ -335,7 +364,7 @@ export function createEyeGrabCallbacks({ saveGaze } = {}) {
   return { startGrab, dropGrab, centroidScreen };
 }
 
-export function createGestureController(eyeCallbacks) {
+export function createGestureController(eyeCallbacks, { onSelectPlanet = null, onResetView = null } = {}) {
   const { startGrab, dropGrab } = eyeCallbacks;
 
   function zoomStart(a, b) {
@@ -367,12 +396,23 @@ export function createGestureController(eyeCallbacks) {
     let wy = toWorldY(my);
     let sx = mx;
     let sy = my;
+    let onSel = false;
     if (SEL.count) {
       [wx, wy] = selCentroid();
       sx = wx * VIEW.z + VIEW.x;
       sy = wy * VIEW.z + VIEW.y;
+      onSel = true;
+    } else if (SOLAR.selectedId) {
+      const sp = bodyScreenPos(SOLAR.selectedId);
+      if (sp) {
+        wx = sp.wx;
+        wy = sp.wy;
+        sx = sp.sx;
+        sy = sp.sy;
+        onSel = true;
+      }
     }
-    G.zoom = { a, b, d0: Math.hypot(a.tx - b.tx, a.ty - b.ty), z0: VIEW.z, wx, wy, sx, sy, onSel: SEL.count > 0 };
+    G.zoom = { a, b, d0: Math.hypot(a.tx - b.tx, a.ty - b.ty), z0: VIEW.z, wx, wy, sx, sy, onSel };
   }
 
   function zoomFrame() {
@@ -407,12 +447,13 @@ export function createGestureController(eyeCallbacks) {
         G.snap = null;
       }
       if (c.pendingClear) c.pendingClear = false;
-      else if (!otherSelecting) {
+      else if (!otherSelecting && !c.selPlanet) {
         if (SEL.count) say(selectedMsg(SEL.count));
         else if (c.selBefore) say('Selection cleared.');
       }
+      c.selPlanet = null;
     } else if (from === 'draw') {
-      finishLasso(c);
+      finishLasso(c, onSelectPlanet);
       c.coolUntil = G.t + 0.4;
     } else if (from === 'gather' && EYE.grab && EYE.grab.ctl === c) {
       dropGrab();
@@ -422,6 +463,13 @@ export function createGestureController(eyeCallbacks) {
 
   function actEnter(c, to) {
     if (to === 'select') {
+      const hitPlanet = onSelectPlanet ? planetAtScreen(c.tx, c.ty, 28) : null;
+      if (hitPlanet) {
+        c.selPlanet = hitPlanet.id;
+        onSelectPlanet(hitPlanet.id);
+        return;
+      }
+      c.selPlanet = null;
       const other = ctls.some((k) => k !== c && k.act === 'select');
       if (!other) G.snap = { m: SEL.m.slice(), count: SEL.count, cleared: false };
       c.selBefore = SEL.count;
@@ -439,12 +487,17 @@ export function createGestureController(eyeCallbacks) {
       c.px = c.fx;
       c.py = c.fy;
     } else if (to === 'gather' && eyesLive()) {
-      startGrab(c);
+      if (EYE.hoverPlanet && onSelectPlanet) {
+        onSelectPlanet(EYE.hoverPlanet);
+      } else {
+        startGrab(c);
+      }
     }
   }
 
   function actFrame(c, panScale = 1) {
     if (c.act === 'select') {
+      if (c.selPlanet) return;
       if (Math.hypot(c.tx - c.selStartX, c.ty - c.selStartY) > 15) c.selMoved = true;
       if (c.pendingClear) {
         if (G.t - c.selT < 0.25) return;
@@ -529,6 +582,17 @@ export function createGestureController(eyeCallbacks) {
 
     if (G.zoom) zoomFrame();
 
+    if (onSelectPlanet) {
+      const hc = ctls.find((k) => k.active);
+      if (hc) {
+        const useTip = hc.act === 'select' || hc.act === 'draw';
+        const hit = planetAtScreen(useTip ? hc.tx : hc.x, useTip ? hc.ty : hc.y, 28);
+        SOLAR.hoveredId = hit ? hit.id : null;
+      } else if (!usingMouse()) {
+        SOLAR.hoveredId = null;
+      }
+    }
+
     // When hands leave the frame for > 0.5s, release any active eye-grab hold without
     // wiping out the user's painted/lassoed selection.
     if (ctls.some((c) => c.active)) G.handAt = t;
@@ -542,8 +606,9 @@ export function createGestureController(eyeCallbacks) {
     else if (G.resetAt === null) G.resetAt = t;
     else if (G.resetAt >= 0 && t - G.resetAt > 0.6) {
       G.resetAt = -1;
-      if (viewMoved()) {
-        resetView();
+      if (viewMoved() || SOLAR.selectedId) {
+        if (onResetView) onResetView();
+        else resetView();
         say('View reset.', 1500);
       }
     }
@@ -562,6 +627,7 @@ export function createGestureController(eyeCallbacks) {
       c.candT = 0;
       c.act = 'none';
       c.spent = false;
+      c.selPlanet = null;
       c.selAdded = false;
       c.selMoved = false;
       c.pendingClear = false;

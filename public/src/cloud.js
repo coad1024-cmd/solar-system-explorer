@@ -508,7 +508,7 @@ export function createRenderer(glCanvasInitial, onResize) {
         SEL.hi = -1;
       }
       gl.viewport(0, 0, glCanvas.width, glCanvas.height);
-      gl.clearColor(0.047, 0.055, 0.067, 1);
+      gl.clearColor(0.027, 0.039, 0.071, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform2f(R.uRes, DIM.W, DIM.H);
       gl.uniform1f(R.uSize, S.size * dpr * clamp(Math.sqrt(VIEW.z), 0.7, 3));
@@ -528,7 +528,7 @@ export function createRenderer(glCanvasInitial, onResize) {
       }
       c.setTransform(dpr, 0, 0, dpr, 0, 0);
       c.globalCompositeOperation = 'source-over';
-      c.fillStyle = '#0c0e11';
+      c.fillStyle = '#070a12';
       c.fillRect(0, 0, DIM.W, DIM.H);
       c.setTransform(dpr * z, 0, 0, dpr * z, dpr * VIEW.x, dpr * VIEW.y);
       for (let i = 0; i < P.n; i++) {

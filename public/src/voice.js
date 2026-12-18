@@ -1,4 +1,5 @@
 import { clusterAt } from './gaze.js';
+import { PLANETS, SOLAR, planetAtScreen } from './solar.js';
 import {
   DIM, EYE, P, SEL, VIEW, VOICE, clampView, eyesLive, mouse, pushUndo,
   say, selClear, selSet, setView, toWorldX, toWorldY, undoState, viewMoved,
@@ -8,9 +9,18 @@ export const VOSK_JS = './vendor/vosk-browser-0.0.8/vosk.js';
 export const VOSK_MODEL = './models/vosk-model-small-en-us-0.15.tar.gz';
 export const VOSK_WORKER = './vendor/vosk-browser-0.0.8/vosk-worker.js';
 
-let startEyeCalFn = () => {};
-export function setVoiceHooks({ startEyeCal }) {
-  startEyeCalFn = startEyeCal;
+let hooks = {
+  startEyeCal: () => {},
+  selectPlanet: null,
+  resetSolarView: null,
+  setOrbitPlaying: null,
+  stepOrbitSpeed: null,
+  startQuiz: null,
+  readFact: null,
+};
+
+export function setVoiceHooks(next) {
+  hooks = { ...hooks, ...next };
 }
 
 export function centroidScreen(idx) {
@@ -67,6 +77,7 @@ export function referentAt(T) {
     how = 'centre';
   }
 
+  const planet = planetAtScreen(sx, sy, 48);
   const r = 0.08 * Math.min(DIM.W, DIM.H);
   const r2 = r * r;
   const z = VIEW.z;
@@ -76,9 +87,9 @@ export function referentAt(T) {
     const dy = P.pos[2 * i + 1] * z + VIEW.y - sy;
     if (dx * dx + dy * dy < r2) near++;
   }
-  if (near < 3) return { why: how === 'gaze' ? 'nothing where you looked' : 'nothing there' };
-  const cl = clusterAt(EYE, P, VIEW, SEL, DIM.W, DIM.H, sx, sy);
-  return { sx, sy, how, cl };
+  if (near < 3 && !planet) return { why: how === 'gaze' ? 'nothing where you looked' : 'nothing there' };
+  const cl = near >= 3 ? clusterAt(EYE, P, VIEW, SEL, DIM.W, DIM.H, sx, sy) : null;
+  return { sx, sy, how, cl, planet };
 }
 
 function settleVoiceAnimation() {
@@ -86,6 +97,13 @@ function settleVoiceAnimation() {
   if (!a) return;
   VOICE.anim = null;
   if (a.set && (VIEW.z !== a.set.z || VIEW.x !== a.set.x || VIEW.y !== a.set.y)) return;
+  if (a.targetId) {
+    const b = SOLAR.bodies.get(a.targetId);
+    if (b) {
+      a.wx = b.wx;
+      a.wy = b.wy;
+    }
+  }
   if (a.wx === null) {
     VIEW.z = a.z1;
     VIEW.x = 0;
@@ -95,18 +113,20 @@ function settleVoiceAnimation() {
   }
 }
 
-export function animateView(z1, sx, sy, tx, ty, home = false) {
+export function animateView(z1, sx, sy, tx, ty, home = false, targetId = null) {
   const now = performance.now();
+  const b = targetId ? SOLAR.bodies.get(targetId) : null;
   VOICE.anim = {
     t0: now,
     z0: VIEW.z,
     z1,
-    wx: home ? null : toWorldX(sx),
-    wy: home ? null : toWorldY(sy),
+    wx: home ? null : b ? b.wx : toWorldX(sx),
+    wy: home ? null : b ? b.wy : toWorldY(sy),
     sx,
     sy,
     tx,
     ty,
+    targetId,
     from: { ...VIEW },
     set: { ...VIEW },
   };
@@ -121,6 +141,13 @@ export function voiceTick(now) {
   if (a.set && (VIEW.z !== a.set.z || VIEW.x !== a.set.x || VIEW.y !== a.set.y)) {
     VOICE.anim = null;
     return;
+  }
+  if (a.targetId) {
+    const b = SOLAR.bodies.get(a.targetId);
+    if (b) {
+      a.wx = b.wx;
+      a.wy = b.wy;
+    }
   }
   const k = Math.max(0, Math.min(1, (now - a.t0) / 400));
   const e = 1 - (1 - k) ** 3;
@@ -141,6 +168,12 @@ export function voiceTick(now) {
 
 function enhance(ref) {
   settleVoiceAnimation();
+  if (ref.planet && hooks.selectPlanet && !ref.cl) {
+    pushUndo(true);
+    VOICE.back.push({ ...VIEW });
+    hooks.selectPlanet(ref.planet.id, { zoom: true });
+    return `flying to ${ref.planet.name}`;
+  }
   let [sx, sy] = [ref.sx, ref.sy];
   if (ref.cl && !ref.cl.sel) {
     const [cx, cy] = centroidScreen(ref.cl.idx);
@@ -172,7 +205,11 @@ function viewBack() {
 }
 
 function voiceSelect(ref, add) {
-  if (!ref.cl) return 'no cluster there';
+  if (ref.planet && hooks.selectPlanet && !ref.cl) {
+    hooks.selectPlanet(ref.planet.id, { zoom: true });
+    return `${ref.planet.name}`;
+  }
+  if (!ref.cl) return 'no planet or cluster there';
   pushUndo();
   const m = add ? SEL.m.slice() : new Uint8Array(P.n);
   for (const i of ref.cl.idx) m[i] = 1;
@@ -182,6 +219,16 @@ function voiceSelect(ref, add) {
   return `${add ? 'added' : 'selected'} ${ref.cl.idx.length.toLocaleString()}`;
 }
 
+function goPlanet(id) {
+  if (!hooks.selectPlanet) return id;
+  settleVoiceAnimation();
+  pushUndo(true);
+  VOICE.back.push({ ...VIEW });
+  hooks.selectPlanet(id, { zoom: true });
+  const p = PLANETS.find((x) => x.id === id);
+  return p ? p.name : id;
+}
+
 export const VOICE_CMDS = [
   [['enhance', 'zoom in'], true, (ref) => enhance(ref)],
   [['zoom out', 'back'], false, () => viewBack()],
@@ -189,13 +236,15 @@ export const VOICE_CMDS = [
     settleVoiceAnimation();
     pushUndo(true);
     VOICE.back.length = 0;
+    if (hooks.resetSolarView) hooks.resetSolarView(false);
     animateView(1, DIM.W / 2, DIM.H / 2, DIM.W / 2, DIM.H / 2, true);
     return 'view reset';
   }],
   [['select', 'select this'], true, (ref) => voiceSelect(ref, false)],
   [['also', 'add this'], true, (ref) => voiceSelect(ref, true)],
   [['clear'], false, () => {
-    if (!SEL.count) return '';
+    if (SOLAR.selectedId) SOLAR.selectedId = null;
+    if (!SEL.count) return 'cleared';
     pushUndo();
     selClear();
     return 'selection cleared';
@@ -203,9 +252,30 @@ export const VOICE_CMDS = [
   [['undo'], false, () => (undoState() ? 'undone' : 'nothing to undo')],
   [['calibrate'], false, () => {
     if (!eyesLive()) return EYE.on ? 'loading the face model' : 'turn eye tracking on first (E)';
-    startEyeCalFn();
+    hooks.startEyeCal();
     return 'calibrating';
   }],
+  [['pause', 'stop'], false, () => {
+    if (hooks.setOrbitPlaying) hooks.setOrbitPlaying(false);
+    else SOLAR.playing = false;
+    return 'orbits paused';
+  }],
+  [['play', 'go'], false, () => {
+    if (hooks.setOrbitPlaying) hooks.setOrbitPlaying(true);
+    else SOLAR.playing = true;
+    return 'orbits playing';
+  }],
+  [['faster'], false, () => (hooks.stepOrbitSpeed ? hooks.stepOrbitSpeed(1) : 'faster')],
+  [['slower'], false, () => (hooks.stepOrbitSpeed ? hooks.stepOrbitSpeed(-1) : 'slower')],
+  [['quiz', 'mission'], false, () => {
+    if (hooks.startQuiz) hooks.startQuiz();
+    return 'space mission started';
+  }],
+  [['read'], false, () => {
+    if (hooks.readFact) hooks.readFact();
+    return 'reading fact';
+  }],
+  ...PLANETS.map((p) => [[p.id], false, () => goPlanet(p.id)]),
 ];
 
 export const PHRASES = VOICE_CMDS.flatMap(([p]) => p);
@@ -309,9 +379,9 @@ export function refreshVoiceUI() {
   $('mic-pill').hidden = !VOICE.on;
   $('mic-pill-text').textContent = !live ? 'Voice: loading…' : VOICE.partial ? `Hearing: ${VOICE.partial}` : 'Voice on · listening';
   $('mic-note').textContent = !VOICE.on
-    ? 'Off. When on, say enhance, zoom out, back, reset, select, also, clear, undo or calibrate. With eye tracking, “enhance” and “select” mean where you were looking as you said them. Recognised in this tab, from a model served here; no audio leaves it.'
+    ? 'Off. When on, say a planet name (like “saturn” or “earth”), “enhance”, “zoom out”, “reset”, “pause”, “play”, “quiz”, or “read”. No audio leaves this tab.'
     : !live ? 'Loading the speech model from this site…'
-    : 'Listening for: enhance · zoom in · zoom out · back · reset · select · also · clear · undo · calibrate.';
+    : 'Listening for: sun · mercury … pluto · enhance · zoom out · reset · pause · play · quiz · read.';
 }
 
 export function stopMic() {
