@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self'; worker-src 'self' blob:; form-action 'none'; base-uri 'none'">
+<title>Solar System Explorer · Gesture Cloud</title>
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<main class="stage" aria-label="Solar System canvas">
+  <canvas id="gl"></canvas>
+  <canvas id="hud"></canvas>
+</main>
+
+<nav id="planet-bar" aria-label="Jump to a planet"></nav>
+
+<aside id="panel" aria-label="Controls">
+  <div class="head">
+    <h1>Solar System Explorer</h1>
+    <button id="panel-min" class="icon" type="button" aria-controls="panel-body" aria-expanded="true" aria-label="Minimise the panel (H)" title="Minimise the panel (H)">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 10l5-5 5 5"/></svg>
+    </button>
+  </div>
+  <div id="panel-body">
+    <p class="sub">Explore the Sun, planets, and asteroid belt using your hands, eyes, voice, or mouse! Pinch or click any planet to learn fun facts, or wave open to swirl asteroids.</p>
+
+    <h2>Input</h2>
+    <div class="seg" role="group" aria-label="Input source">
+      <button id="src-camera" type="button">Camera</button>
+      <button id="src-synth" type="button">Synthetic</button>
+      <button id="src-mouse" type="button" aria-pressed="true">Mouse</button>
+    </div>
+    <div class="seg two" role="group" aria-label="Camera engine">
+      <button id="eng-mp" type="button">MediaPipe</button>
+      <button id="eng-classic" type="button">Classic CV</button>
+    </div>
+    <p class="hint" id="engine-note"></p>
+    <p id="status" role="status" aria-live="polite"></p>
+
+    <h2>Space &amp; Learning</h2>
+    <div class="grid2">
+      <button id="solar-quiz" type="button" aria-pressed="false">Space Mission</button>
+      <button id="solar-play" type="button" aria-pressed="true">Orbits: Play <kbd>Space</kbd></button>
+      <button id="solar-speed" type="button">Speed: 1×</button>
+      <button id="solar-scale" type="button" aria-pressed="false">Size: Kid View</button>
+      <button id="solar-orbits" type="button" aria-pressed="true">Orbit Lines</button>
+      <button id="solar-autoread" type="button" aria-pressed="false">Auto Read</button>
+    </div>
+
+    <h2>Controls</h2>
+    <div class="grid2">
+      <button id="eyes" type="button" aria-pressed="false">Eye tracking <kbd>E</kbd></button>
+      <button id="mic" type="button" aria-pressed="false">Voice commands <kbd>T</kbd></button>
+      <button id="eye-cal" type="button">Calibrate eyes <kbd>K</kbd></button>
+      <button id="view-reset" type="button">Reset view <kbd>Z</kbd></button>
+      <button id="sel-clear" type="button">Clear selection <kbd>Esc</kbd></button>
+      <button id="sel-undo" type="button">Undo <kbd>U</kbd></button>
+      <button id="cam-view" type="button" aria-pressed="true">Camera view <kbd>V</kbd></button>
+      <button id="eye-forget" type="button">Forget eye cal</button>
+    </div>
+    <p class="hint" id="eye-note"></p>
+    <p class="hint" id="mic-note"></p>
+
+    <details id="lab-details">
+      <summary>Vision &amp; Asteroid Lab</summary>
+
+      <h2>The asteroids draw <kbd>S</kbd></h2>
+      <div class="seg four" role="group" aria-label="What the asteroid particles draw">
+        <button id="draw-off" type="button" aria-pressed="true">Orbits</button>
+        <button id="draw-hand" type="button" aria-pressed="false">Hand</button>
+        <button id="draw-camera" type="button" aria-pressed="false">Camera</button>
+        <button id="draw-picture" type="button" aria-pressed="false">Picture</button>
+      </div>
+      <input id="draw-pic-file" type="file" accept="image/*" hidden>
+
+      <h2>Mouse &amp; touch</h2>
+      <div class="seg two no-top" role="group" aria-label="What dragging does">
+        <button id="drag-view" type="button" aria-pressed="false">Pan &amp; zoom</button>
+        <button id="drag-points" type="button" aria-pressed="true">Swirl dust</button>
+      </div>
+      <p class="hint">Click or tap any planet to focus and read its facts. Scroll or pinch to zoom. Ctrl/⌘+drag draws a selection loop.</p>
+
+      <h2>Hand</h2>
+      <div class="meter" aria-hidden="true"><span>fist</span><div class="bar"><i id="needle"></i></div><span>spread</span></div>
+      <p id="mode" class="none">no hand</p>
+      <dl id="stats"></dl>
+
+      <h2>Calibrate</h2>
+      <div class="grid2">
+        <button id="cal-bg" type="button">Background <kbd>B</kbd></button>
+        <button id="cal-colour" type="button">Hand colour <kbd>C</kbd></button>
+        <button id="cal-fist" type="button">Fist pose <kbd>1</kbd></button>
+        <button id="cal-open" type="button">Open pose <kbd>2</kbd></button>
+        <button id="cal-clear" type="button">Forget poses <kbd>0</kbd></button>
+        <button id="selftest" type="button">Self-test</button>
+      </div>
+      <p class="hint" id="calib-note">Hold a pose and press its key. Recording your own fist and open hand teaches the detector your hand.</p>
+      <p id="selftest-out" role="status" aria-live="polite"></p>
+
+      <h2>Record your gestures</h2>
+      <div class="grid2">
+        <select id="rec-label" aria-label="Pose to record"></select>
+        <button id="rec-go" type="button">Record 3 s</button>
+        <button id="rec-fit" type="button">Fit thresholds</button>
+        <button id="rec-export" type="button">Export JSON</button>
+        <button id="rec-reset" type="button">Reset thresholds</button>
+        <button id="rec-clear" type="button">Clear clips</button>
+      </div>
+      <p class="hint" id="rec-note">MediaPipe camera only. Pick a pose, press Record, hold it (moving a little) for 3 s with only that hand in view. Do every pose a few times, then Fit.</p>
+      <div id="rec-matrix"></div>
+
+      <h2>Tuning</h2>
+      <label class="slider"><span>Skin match</span><output data-for="skin"></output><input type="range" data-key="skin" min="0.02" max="0.5" step="0.01"></label>
+      <label class="slider"><span>Motion threshold</span><output data-for="motion"></output><input type="range" data-key="motion" min="10" max="120" step="1"></label>
+      <label class="slider"><span>Reach</span><output data-for="reach"></output><input type="range" data-key="reach" min="0.4" max="2" step="0.05"></label>
+      <label class="slider"><span>Strength</span><output data-for="strength"></output><input type="range" data-key="strength" min="0.2" max="3" step="0.05"></label>
+      <label class="slider"><span>Return to orbit (0 sculpts)</span><output data-for="spring"></output><input type="range" data-key="spring" min="0" max="2" step="0.05"></label>
+      <label class="slider"><span>Palm pan speed</span><output data-for="pan"></output><input type="range" data-key="pan" min="0.5" max="4" step="0.1"></label>
+      <label class="slider"><span>Smoothing (0 = least lag)</span><output data-for="smooth"></output><input type="range" data-key="smooth" min="0" max="1" step="0.05"></label>
+      <label class="slider"><span>Prediction (0 = off)</span><output data-for="predict"></output><input type="range" data-key="predict" min="0" max="1.5" step="0.05"></label>
+      <label class="slider"><span>Dust size</span><output data-for="size"></output><input type="range" data-key="size" min="1" max="6" step="0.5"></label>
+
+      <h2>Custom Cloud</h2>
+      <div class="grid2">
+        <button id="cloud-new" type="button">Solar Belt <kbd>R</kbd></button>
+        <label class="file">Load file<input type="file" id="file" accept="image/*,.csv,.tsv,.txt"></label>
+      </div>
+      <p class="hint">Or drop an image or CSV anywhere to explore custom points, then press Solar Belt (R) to return.</p>
+    </details>
+
+    <footer>
+      <p>Frames never leave this tab. Strict CSP keeps camera, eye, and voice inference completely on-device.</p>
+      <p class="hint">H panel · G tips · Space play/pause · Z reset view · E eyes · T voice · S shape</p>
+    </footer>
+  </div>
+</aside>
+
+<section id="quiz-card" aria-label="Space Mission Quiz" hidden>
+  <div class="quiz-head">
+    <span id="quiz-progress">Mission 1 of 10</span>
+    <span id="quiz-score">★ 0</span>
+  </div>
+  <p id="quiz-clue"></p>
+  <p id="quiz-feedback" role="status" aria-live="polite"></p>
+  <div class="quiz-actions">
+    <button id="quiz-skip" type="button">Next Clue</button>
+    <button id="quiz-stop" type="button">End Mission</button>
+  </div>
+</section>
+
+<aside id="fact-card" aria-label="Planet information" hidden>
+  <div class="fact-head">
+    <span id="fact-badge" aria-hidden="true"></span>
+    <div>
+      <h2 id="fact-name">Planet</h2>
+      <p id="fact-kind"></p>
+    </div>
+    <button id="fact-close" class="icon" type="button" aria-label="Close fact card">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+  </div>
+  <div id="fact-compare"></div>
+  <dl id="fact-stats"></dl>
+  <ul id="fact-list"></ul>
+  <div class="fact-actions">
+    <button id="fact-prev" type="button">← Prev</button>
+    <button id="fact-read" type="button">Read Aloud</button>
+    <button id="fact-next" type="button">Next →</button>
+  </div>
+</aside>
+
+<figure id="camfig">
+  <canvas id="cam" width="320" height="240"></canvas>
+  <figcaption id="camcap">Vision input appears here.</figcaption>
+</figure>
+
+<section id="guide" aria-label="Gesture guide">
+  <p id="coach"></p>
+  <p id="say" class="sr" role="status" aria-live="polite"></p>
+  <div id="tray">
+    <div id="chips"></div>
+    <button id="guide-cam" type="button" hidden>Use my hands</button>
+    <button id="guide-hide" class="icon" type="button" aria-label="Hide gesture tips (G)" title="Hide gesture tips (G)">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+  </div>
+  <button id="guide-show" type="button" hidden>Gesture tips <kbd>G</kbd></button>
+</section>
+
+<div id="drop">Drop an image or CSV</div>
+
+<dialog id="eyecal" aria-labelledby="eyecal-text">
+  <i id="eyecal-dot" aria-hidden="true"></i>
+  <div id="eyecal-controls">
+    <p id="eyecal-text" role="status" aria-live="polite"></p>
+    <button id="eyecal-cancel" type="button" autofocus>Cancel calibration <kbd>Esc</kbd></button>
+  </div>
+</dialog>
+
+<p id="eyes-pill" hidden>Eye tracking on · <kbd>E</kbd> turns it off</p>
+<p id="mic-pill" hidden><span id="mic-pill-text">Voice on</span> · <kbd>T</kbd> turns it off</p>
+<video id="video" playsinline muted aria-hidden="true"></video>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
